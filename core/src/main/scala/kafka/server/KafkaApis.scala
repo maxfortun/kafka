@@ -124,6 +124,8 @@ class KafkaApis(val requestChannel: RequestChannel,
   val requestHelper = new RequestHandlerHelper(requestChannel, quotas, time)
   val aclApis = new AclApis(authHelper, authorizerPlugin, requestHelper, ProcessRole.BrokerRole, config)
   val configManager = new ConfigAdminManager(brokerId, config, configRepository)
+  val produceRequestInterceptor: ProduceRequestInterceptor = ProduceRequestInterceptorFactory.getProduceRequestInterceptor()
+  val produceResponseInterceptor: ProduceResponseInterceptor = ProduceResponseInterceptorFactory.getProduceResponseInterceptor()
   val describeTopicPartitionsRequestHandler = new DescribeTopicPartitionsRequestHandler(
     metadataCache, authHelper, config)
   val shareGroupConfigProvider = new ShareGroupConfigProvider(groupConfigManager)
@@ -410,13 +412,38 @@ class KafkaApis(val requestChannel: RequestChannel,
       }
     }
 
+    // The interceptors see topics by name: from v13 a request names them by id only. Each one known here gets its
+    // name; the id still decides below. The collection is keyed by name and id: each one is taken out (which unlinks
+    // it: clear() doesn't, and add() then quietly refuses it) and added back.
+    val unnamedTopics = produceRequest.data.topicData.asScala
+      .filter(t => (t.name == null || t.name.isEmpty) && !t.topicId.equals(Uuid.ZERO_UUID)).toList
+    unnamedTopics.foreach { topic =>
+      val name = metadataCache.getTopicName(topic.topicId)
+      if (name.isPresent) {
+        produceRequest.data.topicData.remove(topic)
+        topic.setName(name.get)
+        produceRequest.data.topicData.mustAdd(topic)
+      }
+    }
+
+    // The interceptor may add partitions (e.g. a dead letter topic). Clients fail on responses for partitions they did not send.
+    val requestedPartitions = produceRequest.data.topicData.asScala.flatMap { topic =>
+      topic.partitionData.asScala.map(partition => new TopicPartition(topic.name, partition.index))
+    }.toSet
+
+    // Run the interceptor to transform records and/or signal per-partition errors
+    val interceptResult = produceRequestInterceptor.intercept(produceRequest.data(), request.header.apiVersion)
+    val interceptedData = interceptResult.data()
+    val interceptorErrors = interceptResult.partitionErrors().asScala
+
     val unauthorizedTopicResponses = mutable.Map[TopicIdPartition, PartitionResponse]()
     val nonExistingTopicResponses = mutable.Map[TopicIdPartition, PartitionResponse]()
     val invalidRequestResponses = mutable.Map[TopicIdPartition, PartitionResponse]()
+    val interceptorResponses = mutable.Map[TopicIdPartition, PartitionResponse]()
     val authorizedRequestInfo = mutable.Map[TopicIdPartition, MemoryRecords]()
     val topicIdToPartitionData = new mutable.ArrayBuffer[(TopicIdPartition, ProduceRequestData.PartitionProduceData)]
 
-    produceRequest.data.topicData.forEach { topic =>
+    interceptedData.topicData.forEach { topic =>
       topic.partitionData.forEach { partition =>
         val (topicName, topicId) = if (topic.topicId().equals(Uuid.ZERO_UUID)) {
           (topic.name(), metadataCache.getTopicId(topic.name()))
@@ -425,11 +452,17 @@ class KafkaApis(val requestChannel: RequestChannel,
         }
 
         val topicPartition = new TopicPartition(topicName, partition.index())
-        // To be compatible with the old version, only return UNKNOWN_TOPIC_ID if request version uses topicId, but the corresponding topic name can't be found.
-        if (topicName.isEmpty && request.header.apiVersion > 12)
-          nonExistingTopicResponses += new TopicIdPartition(topicId, topicPartition) -> new PartitionResponse(Errors.UNKNOWN_TOPIC_ID)
-        else
-          topicIdToPartitionData += new TopicIdPartition(topicId, topicPartition) -> partition
+        // A partition the interceptor answered with an error isn't written
+        interceptorErrors.get(topicPartition) match {
+          case Some(error) =>
+            interceptorResponses += new TopicIdPartition(topicId, topicPartition) -> new PartitionResponse(error)
+          case None =>
+            // To be compatible with the old version, only return UNKNOWN_TOPIC_ID if request version uses topicId, but the corresponding topic name can't be found.
+            if (topicName.isEmpty && request.header.apiVersion > 12)
+              nonExistingTopicResponses += new TopicIdPartition(topicId, topicPartition) -> new PartitionResponse(Errors.UNKNOWN_TOPIC_ID)
+            else
+              topicIdToPartitionData += new TopicIdPartition(topicId, topicPartition) -> partition
+        }
       }
     }
     // cache the result to avoid redundant authorization calls
@@ -460,7 +493,23 @@ class KafkaApis(val requestChannel: RequestChannel,
     // https://issues.apache.org/jira/browse/KAFKA-10730
     @nowarn("cat=deprecation")
     def sendResponseCallback(responseStatus: Map[TopicIdPartition, PartitionResponse]): Unit = {
-      val mergedResponseStatus = responseStatus ++ unauthorizedTopicResponses ++ nonExistingTopicResponses ++ invalidRequestResponses
+      val (mergedResponseStatus, addedResponseStatus) = (responseStatus ++ unauthorizedTopicResponses ++ nonExistingTopicResponses ++
+        invalidRequestResponses ++ interceptorResponses).partition { case (topicIdPartition, _) => requestedPartitions.contains(topicIdPartition.topicPartition) }
+      addedResponseStatus.foreachEntry { (topicIdPartition, status) =>
+        if (status.error != Errors.NONE)
+          warn(s"Produce to interceptor-added partition $topicIdPartition failed with ${status.error.exceptionName}")
+      }
+
+      // Call the response interceptor with the successful responses (those that were actually written)
+      try {
+        produceResponseInterceptor.onAppend(interceptedData,
+          responseStatus.map { case (topicIdPartition, status) => topicIdPartition.topicPartition -> status }.asJava,
+          request.header.apiVersion)
+      } catch {
+        case e: Exception =>
+          warn(s"ProduceResponseInterceptor.onAppend failed", e)
+      }
+
       var errorInResponse = false
 
       val nodeEndpoints = new mutable.HashMap[Int, Node]

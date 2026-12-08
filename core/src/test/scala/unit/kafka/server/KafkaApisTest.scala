@@ -2825,6 +2825,58 @@ class KafkaApisTest extends Logging {
   }
 
   @Test
+  def testProduceInterceptorsSeeTopicNamesAndTheirErrorsAreAnswered(): Unit = {
+    val topic = "topic"
+    val topicId = Uuid.fromString("d2Gg8tgzJa2JYK2eTHUapg")
+    addTopicToMetadataCache(topic, numPartitions = 2, topicId = topicId)
+    val written = new TopicIdPartition(topicId, 0, topic)
+    val rejected = new TopicIdPartition(topicId, 1, topic)
+
+    System.setProperty(ProduceRequestInterceptorFactory.PRODUCE_REQUEST_INTERCEPTOR_PROPERTY, classOf[KafkaApisTestProduceInterceptor].getName)
+    System.setProperty(ProduceResponseInterceptorFactory.PRODUCE_RESPONSE_INTERCEPTOR_PROPERTY, classOf[KafkaApisTestProduceInterceptor].getName)
+    try {
+      for (version <- ApiKeys.PRODUCE.oldestVersion to ApiKeys.PRODUCE.latestVersion) {
+        reset(replicaManager, clientQuotaManager, clientRequestQuotaManager, requestChannel, txnCoordinator)
+        KafkaApisTestProduceInterceptor.reset()
+
+        // from v13 the request names the topic by id only
+        val produceData = new ProduceRequestData.TopicProduceData()
+          .setPartitionData(util.List.of(written, rejected).asScala.map(tp => new ProduceRequestData.PartitionProduceData()
+            .setIndex(tp.partition)
+            .setRecords(MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("test".getBytes)))).asJava)
+        if (version >= 13) produceData.setTopicId(topicId) else produceData.setName(topic)
+        val request = buildRequest(ProduceRequest.builder(new ProduceRequestData()
+          .setTopicData(new ProduceRequestData.TopicProduceDataCollection(util.List.of(produceData).iterator))
+          .setAcks(1.toShort)
+          .setTimeoutMs(5000))
+          .build(version.toShort))
+
+        val entries: ArgumentCaptor[Map[TopicIdPartition, MemoryRecords]] = ArgumentCaptor.forClass(classOf[Map[TopicIdPartition, MemoryRecords]])
+        val responseCallback: ArgumentCaptor[Map[TopicIdPartition, PartitionResponse] => Unit] = ArgumentCaptor.forClass(classOf[Map[TopicIdPartition, PartitionResponse] => Unit])
+        when(replicaManager.handleProduceAppend(anyLong, anyShort, ArgumentMatchers.eq(false), any(), entries.capture(),
+          responseCallback.capture(), any(), any(), any())
+        ).thenAnswer(_ => responseCallback.getValue.apply(Map(written -> new PartitionResponse(Errors.NONE, 42L, -1L, 0L))))
+        when(clientRequestQuotaManager.maybeRecordAndGetThrottleTimeMs(any[Request](), any[Long])).thenReturn(0)
+        when(clientQuotaManager.maybeRecordAndGetThrottleTimeMs(any[Session](), anyString, anyDouble, anyLong)).thenReturn(0)
+        kafkaApis = createKafkaApis()
+        kafkaApis.handleProduceRequest(request, RequestLocal.withThreadConfinedCaching)
+
+        assertEquals(List(topic), KafkaApisTestProduceInterceptor.seenTopics.toList, s"v$version: the interceptor sees the topic by name")
+        assertEquals(Set(written.partition), entries.getValue.keySet.map(_.partition), s"v$version: only the partition it didn't reject is written")
+        val response = verifyNoThrottling[ProduceResponse](request)
+        val errors = response.data.responses.asScala.flatMap(_.partitionResponses.asScala.map(p => p.index -> Errors.forCode(p.errorCode))).toMap
+        assertEquals(Map(written.partition -> Errors.NONE, rejected.partition -> Errors.INVALID_RECORD), errors, s"v$version: both answered")
+        assertEquals(Map(written.topicPartition -> 42L), KafkaApisTestProduceInterceptor.appended.toMap, s"v$version: onAppend gets what was written")
+        kafkaApis.close()
+        kafkaApis = null
+      }
+    } finally {
+      System.clearProperty(ProduceRequestInterceptorFactory.PRODUCE_REQUEST_INTERCEPTOR_PROPERTY)
+      System.clearProperty(ProduceResponseInterceptorFactory.PRODUCE_RESPONSE_INTERCEPTOR_PROPERTY)
+    }
+  }
+
+  @Test
   def testProduceResponseContainsNewLeaderOnNotLeaderOrFollower(): Unit = {
     val topic = "topic"
     val topicId = Uuid.fromString("d2Gg8tgzJa2JYK2eTHUapg")
@@ -15061,4 +15113,23 @@ class KafkaApisTest extends Logging {
     }
     response
   }
+}
+
+// Loaded by name by the interceptor factories: records what it sees, rejects partition 1
+class KafkaApisTestProduceInterceptor extends ProduceRequestInterceptor with ProduceResponseInterceptor {
+  override def intercept(data: ProduceRequestData, version: Short): InterceptResult = {
+    data.topicData.forEach(t => KafkaApisTestProduceInterceptor.seenTopics += t.name)
+    val errors = new util.HashMap[TopicPartition, Errors]()
+    data.topicData.forEach(t => t.partitionData.forEach(p => if (p.index == 1) errors.put(new TopicPartition(t.name, p.index), Errors.INVALID_RECORD)))
+    new InterceptResult(data, errors)
+  }
+
+  override def onAppend(requestData: ProduceRequestData, responses: util.Map[TopicPartition, PartitionResponse], version: Short): Unit =
+    responses.forEach((tp, r) => KafkaApisTestProduceInterceptor.appended += tp -> r.baseOffset)
+}
+
+object KafkaApisTestProduceInterceptor {
+  val seenTopics: mutable.ArrayBuffer[String] = mutable.ArrayBuffer[String]()
+  val appended: mutable.Map[TopicPartition, Long] = mutable.Map[TopicPartition, Long]()
+  def reset(): Unit = { seenTopics.clear(); appended.clear() }
 }
